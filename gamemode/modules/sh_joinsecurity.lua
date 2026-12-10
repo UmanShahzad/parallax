@@ -27,6 +27,23 @@ ax.config:Add("joinsecurity.antivpn", ax.type.bool, false, {
     category = "general",
 })
 
+ax.config:Add("joinsecurity.antivpn.provider", ax.type.array, "proxycheck", {
+    description = "joinsecurity.antivpn.provider.help",
+    subCategory = "joinsecurity",
+    category = "general",
+    choices = {
+        ["proxycheck"] = "proxycheck.io",
+        ["vpndetection"] = "VPNDetection"
+    }
+})
+
+ax.config:Add("joinsecurity.antivpn.key", ax.type.string, "", {
+    description = "joinsecurity.antivpn.key.help",
+    subCategory = "joinsecurity",
+    category = "general",
+    bServerOnly = true,
+})
+
 ax.localization:Register("en", {
     ["subcategory.joinsecurity"] = "Join Security",
 
@@ -40,6 +57,10 @@ ax.localization:Register("en", {
 
     ["config.joinsecurity.antivpn"] = "Anti-VPN",
     ["config.joinsecurity.antivpn.help"] = "Kicks players using VPN services.",
+    ["config.joinsecurity.antivpn.provider"] = "Anti-VPN Provider",
+    ["config.joinsecurity.antivpn.provider.help"] = "The service that checks each joining player's IP address.",
+    ["config.joinsecurity.antivpn.key"] = "Anti-VPN API Key",
+    ["config.joinsecurity.antivpn.key.help"] = "Optional API key for the selected provider. VPNDetection answers without one, but its VPN flag needs a free key.",
 
     ["config.joinsecurity.versionmismatch.branchmatch"] = "Branch Match",
     ["config.joinsecurity.versionmismatch.branchmatch.help"] = "Only kicks players with mismatched client versions on the same branch as the server.",
@@ -70,23 +91,72 @@ if ( SERVER ) then
     MODULE.GMODVERSION  = VERSION
     MODULE.GMODBRANCH   = BRANCH
     MODULE.ProxyURL = "https://proxycheck.io/v3/"
+    MODULE.VPNDetectionURL = "https://api.vpndetection.io/"
+
+    -- Each provider builds its request and reads its answer: true is a VPN, false is not, nil is unknown.
+    MODULE.AntiVPNProviders = {
+        proxycheck = {
+            Request = function(ip, key)
+                local url = MODULE.ProxyURL .. ip
+                if ( key != "" ) then
+                    url = url .. "?key=" .. key
+                end
+
+                return url, {}
+            end,
+            IsVPN = function(data, ip)
+                local result = data[ip]
+                if ( !istable(result) or !istable(result.detections) ) then return nil end
+
+                return result.detections.vpn == true
+            end,
+        },
+        vpndetection = {
+            Request = function(ip, key)
+                local headers = {}
+                if ( key != "" ) then
+                    headers["Authorization"] = "Bearer " .. key
+                end
+
+                return MODULE.VPNDetectionURL .. ip, headers
+            end,
+            IsVPN = function(data, ip)
+                if ( data.is_vpn == nil ) then
+                    if ( !MODULE.bWarnedVPNDetectionKey ) then
+                        MODULE.bWarnedVPNDetectionKey = true
+                        print("VPNDetection answered without its VPN flag; set joinsecurity.antivpn.key to a free key from https://vpndetection.io")
+                    end
+
+                    return nil
+                end
+
+                return data.is_vpn == true
+            end,
+        },
+    }
+
     function MODULE:PlayerAuthed(client, steamid, _)
         if ( game.SinglePlayer() ) then return end
 
         if ( ax.config:Get("joinsecurity.antivpn", true) ) then
-            local ip = client:IPAddress()
-            http.Fetch(self.ProxyURL .. ip, function(body, size, headers, responseCode)
+            local ip = string.match(client:IPAddress(), "^[^:]+")
+            local provider = self.AntiVPNProviders[ax.config:Get("joinsecurity.antivpn.provider", "proxycheck")] or self.AntiVPNProviders.proxycheck
+            local url, headers = provider.Request(ip, ax.config:Get("joinsecurity.antivpn.key", ""))
+
+            http.Fetch(url, function(body, size, responseHeaders, responseCode)
                 if ( responseCode != 200 ) then return end
+                if ( !IsValid(client) ) then return end
 
                 local data = util.JSONToTable(body)
-                local result = data[ip]
-                if ( data and result and result.detections.vpn == true ) then
+                if ( !istable(data) ) then return end
+
+                if ( provider.IsVPN(data, ip) == true ) then
                     client:Kick(ax.localization:GetPhrase("joinsecurity.antivpn.kick_msg") or "You are not allowed to use a VPN.")
                     print("Player " .. client:SteamName() .. "(" .. client:SteamID64() .. ")" .. " has been kicked for using a VPN.")
                 end
             end, function(error)
                 print("Error fetching proxy check data for player " .. client:SteamName() .. ": " .. error)
-            end)
+            end, headers)
         end
 
         if ( ax.config:Get("joinsecurity.antifamilyshare", true) ) then
